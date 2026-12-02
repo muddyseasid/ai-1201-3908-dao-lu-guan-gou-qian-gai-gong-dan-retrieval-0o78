@@ -2,8 +2,10 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .model import Candidate, Conflict, Missing, Request, identifier, integer
+from .permit_generations.lock import generation_lock
 from .permit_generations.service import Catalog
 from .manhole_postings.service import compile_index, inspect_query
+from .crew_load.contracts import RoutingPolicy
 from .crew_load.service import distribution, epoch_horizon, validate as validate_signal
 from .work_clearance.service import available, validate as validate_gate
 from .shift_queue.service import choose_with_metrics, validate as validate_display
@@ -18,9 +20,17 @@ class Inquiry:
     release: object
     receipt: RunKey
 
-    def ingest(self, journal):
-        window = epoch_horizon(self.release,self.request.at)
-        return journal.observations(self.receipt.epoch,window['first_observation'],window['before'])
+    def ingest(self, journal, catalog):
+        routing = RoutingPolicy.parse(self.release.policy)
+        first = max(0, self.request.at - routing.window_seconds)
+        # Only failures this content version can own count toward its route.
+        # A forward publish starts clean; a rollback re-admits the restored
+        # version's own history, which is the whole point of returning to it.
+        # Rows from other versions are reported as ``excluded`` for audit.
+        reading = journal.routed_window(self.release.version, first, self.request.at)
+        reading['implicated'] = journal.implicated(self.release.version, first, self.request.at)
+        reading['previous_lane'] = journal.lane_state(self.release.version)
+        return reading
 
     def decide(self, stats):
         permitted, filtered = available(self.release,self.request)
@@ -32,14 +42,18 @@ class Inquiry:
             filtered[code] = field[code]+filtered.get(code,0)
         screen = choose_with_metrics(local,self.request,route,checked)
         certificate = dict(digest=self.release.digest,at=self.request.at,search=receipt,recalled=len(candidates),
-                           route=route.lane,experiment=route.experiment,bucket=route.bucket,route_reason=route.reason)
+                           route=route.lane,experiment=route.experiment,bucket=route.bucket,route_reason=route.reason,
+                           routing={name:getattr(route,name) for name in
+                                    ('lane','reason','samples','failed','error_rate','window_seconds','excluded','attributable')}
+                                   | {'implicated': list(route.implicated)})
         return dict(screen,**certificate,filtered=filtered,signals=asdict(weights),observation_window=epoch_horizon(local,self.request.at))
 
 
 class Desk:
     def __init__(self, root):
         directory = Path(root)
-        self.catalog = Catalog(directory/'field.db',self.compile)
+        self.lock = directory/'generation.lock'
+        self.catalog = Catalog(directory/'field.db',self.compile,lock_path=self.lock)
         self.receipts = Receipts(directory/'service.db')
 
     @staticmethod
@@ -54,11 +68,26 @@ class Desk:
         while retries:
             release = self.catalog.read()
             key = RunKey.build(request,release)
-            query = Inquiry(request,release,key)
+            # A request id that already owns a receipt in this generation is
+            # replayed verbatim, even if the lane has since turned conservative.
+            # A new request id is evaluated against the current route.
             outcome = self.receipts.replay(key)
             if outcome is None:
-                finding = query.decide(query.ingest(self.receipts))
-                outcome = self.receipts.save(query.receipt,finding['route'],finding)
+                query = Inquiry(request,release,key)
+                finding = query.decide(query.ingest(self.receipts,self.catalog))
+                # Land the receipt while holding the shared generation lock and
+                # re-check the active generation under it.  A release that
+                # activated meanwhile must not let a stale receipt through.
+                try:
+                    with generation_lock(self.lock,exclusive=False):
+                        outcome = self.receipts.save(key,finding['route'],finding,current=self.catalog.position())
+                except Conflict as issue:
+                    # Only a generation that moved under us is retryable; a
+                    # reused request id with a different body must surface.
+                    if 'CATALOG_MOVED_DURING_REQUEST' not in str(issue):
+                        raise
+                    retries -= 1
+                    continue
             if self.catalog.read().epoch != key.epoch:
                 retries -= 1
                 continue

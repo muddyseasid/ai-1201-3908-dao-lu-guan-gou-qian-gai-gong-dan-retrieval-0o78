@@ -3,12 +3,14 @@ import json
 from ..model import Conflict, ContractError, Missing, encoded, fingerprint, identifier, integer, mapping, text
 from .contracts import Snapshot, parse_changes
 from .generations import Database, active, activate
+from .lock import generation_lock
 
 
 class Catalog:
-    def __init__(self, path, compile_generation):
+    def __init__(self, path, compile_generation, lock_path=None):
         self.database = Database(path)
         self.compile_generation = compile_generation
+        self.lock = lock_path
 
     @staticmethod
     def _read_release(conn, version):
@@ -24,6 +26,16 @@ class Catalog:
         if actual != integer(payload.get('expected_epoch'), 'expected_epoch'):
             raise Conflict('STALE_EPOCH')
 
+    def _exclusive(self):
+        return generation_lock(self.lock, exclusive=True) if self.lock else _null()
+
+    def position(self):
+        """Active ``(epoch, version)``; callable under the shared lock."""
+        def read():
+            opened = self.read()
+            return opened.epoch, opened.version
+        return read
+
     def read(self):
         with self.database.connect() as conn:
             conn.execute('BEGIN')
@@ -37,51 +49,53 @@ class Catalog:
         changes = parse_changes(body)
         operator = identifier(body.get('operator', 'desk'), 'operator')
         expected = integer(body.get('expected_epoch'), 'expected_epoch')
-        with self.database.connect() as conn:
-            previous = self.read()
-            old, _, _ = self._read_release(conn, previous.version)
-        self._assert_epoch(previous.epoch, body)
-        rows = old['rows'].copy()
-        revisions = old['revisions'].copy()
-        for key, record in changes.records.items():
-            revision = record['revision']
-            if revision <= revisions.get(key, 0) and rows.get(key) != record:
-                raise Conflict(f'{key}: STALE_RECORD')
-            rows[key] = record
-            revisions[key] = revision
-        for key, revision in changes.removed.items():
-            if revision <= revisions.get(key, 0):
-                raise Conflict(f'{key}: STALE_TOMBSTONE')
-            revisions[key] = revision
-            rows.pop(key, None)
-        policy = mapping(body.get('policy', old['policy']), 'policy')
-        if len(rows) > 3000:
-            raise ContractError('CATALOG_CAPACITY')
-        index = self.compile_generation(rows, policy, old['index'], set(changes.records) | set(changes.removed))
-        state = {'rows': rows, 'policy': policy, 'index': index, 'revisions': revisions}
-        digest = fingerprint(state)
-        with self.database.connect(write=True) as conn:
-            epoch, version = active(conn)
-            if epoch != expected:
-                raise Conflict('STALE_EPOCH')
-            if digest == previous.digest:
-                return {'epoch': epoch, 'version': version, 'digest': digest, 'rejected': changes.rejected, 'unchanged': True}
-            next_version = conn.execute('SELECT coalesce(max(version), 0)+1 FROM releases').fetchone()[0]
-            conn.execute('INSERT INTO releases VALUES (?, ?, ?, ?, ?)', (next_version, version, digest, encoded(state), operator))
-            activate(conn, epoch + 1, next_version, 'publish', operator)
+        with self._exclusive():
+            with self.database.connect() as conn:
+                previous = self.read()
+                old, _, _ = self._read_release(conn, previous.version)
+            self._assert_epoch(previous.epoch, body)
+            rows = old['rows'].copy()
+            revisions = old['revisions'].copy()
+            for key, record in changes.records.items():
+                revision = record['revision']
+                if revision <= revisions.get(key, 0) and rows.get(key) != record:
+                    raise Conflict(f'{key}: STALE_RECORD')
+                rows[key] = record
+                revisions[key] = revision
+            for key, revision in changes.removed.items():
+                if revision <= revisions.get(key, 0):
+                    raise Conflict(f'{key}: STALE_TOMBSTONE')
+                revisions[key] = revision
+                rows.pop(key, None)
+            policy = mapping(body.get('policy', old['policy']), 'policy')
+            if len(rows) > 3000:
+                raise ContractError('CATALOG_CAPACITY')
+            index = self.compile_generation(rows, policy, old['index'], set(changes.records) | set(changes.removed))
+            state = {'rows': rows, 'policy': policy, 'index': index, 'revisions': revisions}
+            digest = fingerprint(state)
+            with self.database.connect(write=True) as conn:
+                epoch, version = active(conn)
+                if epoch != expected:
+                    raise Conflict('STALE_EPOCH')
+                if digest == previous.digest:
+                    return {'epoch': epoch, 'version': version, 'digest': digest, 'rejected': changes.rejected, 'unchanged': True}
+                next_version = conn.execute('SELECT coalesce(max(version), 0)+1 FROM releases').fetchone()[0]
+                conn.execute('INSERT INTO releases VALUES (?, ?, ?, ?, ?)', (next_version, version, digest, encoded(state), operator))
+                activate(conn, epoch + 1, next_version, 'publish', operator)
         return {'epoch': epoch + 1, 'version': next_version, 'digest': digest, 'rejected': changes.rejected, 'accepted': len(changes.records), 'removed': len(changes.removed)}
 
     def restore(self, payload):
         body = mapping(payload, 'rollback')
         target = integer(body.get('version'), 'version', 1)
         operator = identifier(body.get('operator', 'desk'), 'operator')
-        with self.database.connect(write=True) as conn:
-            epoch, version = active(conn)
-            self._assert_epoch(epoch, body)
-            self._read_release(conn, target)
-            if version != target:
-                epoch += 1
-                activate(conn, epoch, target, 'rollback', operator)
+        with self._exclusive():
+            with self.database.connect(write=True) as conn:
+                epoch, version = active(conn)
+                self._assert_epoch(epoch, body)
+                self._read_release(conn, target)
+                if version != target:
+                    epoch += 1
+                    activate(conn, epoch, target, 'rollback', operator)
         return {'epoch': epoch, 'version': target, 'previous': version}
 
     def hold(self, payload):
@@ -94,14 +108,15 @@ class Catalog:
         reason = text(body.get('reason'), 'reason', 120)
         operator = identifier(body.get('operator', 'desk'), 'operator')
         value = {'blocked': mode, 'revision': revision, 'reason': reason}
-        with self.database.connect(write=True) as conn:
-            epoch, version = active(conn)
-            self._assert_epoch(epoch, body)
-            old = conn.execute('SELECT revision FROM live_holds WHERE item_key=?', (key,)).fetchone()
-            if old and revision <= old['revision']:
-                raise Conflict('STALE_HOLD')
-            conn.execute('INSERT OR REPLACE INTO live_holds VALUES (?, ?, ?)', (key, revision, encoded(value)))
-            activate(conn, epoch + 1, version, 'hold', operator)
+        with self._exclusive():
+            with self.database.connect(write=True) as conn:
+                epoch, version = active(conn)
+                self._assert_epoch(epoch, body)
+                old = conn.execute('SELECT revision FROM live_holds WHERE item_key=?', (key,)).fetchone()
+                if old and revision <= old['revision']:
+                    raise Conflict('STALE_HOLD')
+                conn.execute('INSERT OR REPLACE INTO live_holds VALUES (?, ?, ?)', (key, revision, encoded(value)))
+                activate(conn, epoch + 1, version, 'hold', operator)
         return {'epoch': epoch + 1, 'version': version, 'key': key, **value}
 
     def history(self, after=0):
@@ -114,3 +129,11 @@ class Catalog:
             state, parent, digest = self._read_release(conn, version)
             return {'version': version, 'parent': parent, 'digest': digest,
                     'records': len(state['rows']), 'tombstones': len(state['revisions'])-len(state['rows'])}
+
+
+class _null:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False

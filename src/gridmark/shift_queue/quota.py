@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from ..model import integer, mapping
-from .contracts import canonical_order, render
+from .contracts import canonical_order, demote_implicated, render
 
 
 @dataclass(frozen=True)
@@ -91,11 +91,12 @@ def decide(snapshot, request, cohort, pool, limit, rule):
             queue[key] -= 1
         queue = {key: slots for key,slots in queue.items() if slots and bins[key] and taken[key] < rule.maximum}
     if rule.fill and len(output) < limit:
-        for hit in canonical_order([hit for bucket in bins.values() for hit in bucket]):
+        remainder = canonical_order([hit for bucket in bins.values() for hit in bucket])
+        for hit in remainder:
             key = hit.row['group']
             if taken[key] < rule.maximum and len(output) < limit:
                 output.append(hit)
                 taken[key] += 1
-    details = slot_sources(output,budgets,limit)
+    details = slot_sources(demote_implicated(output, cohort),budgets,limit)
     return {'items': details, 'allocation': taken, 'slot_trace':budget_details(budgets,taken,bins),
             'planned_allocation': budgets, 'unused_slots': limit-len(output),'totals':trace_fill(bins,budgets,taken)}

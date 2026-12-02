@@ -35,6 +35,20 @@ def demand_limit(request, policy):
     return min(request.limit, policy.request_cap)
 
 
+def demote_implicated(ordered, cohort):
+    """Stable partition used after allocation.
+
+    The quota sets *which* rows are dispatched; this pass only changes the
+    order they are handed out.  Items implicated in recent failures move
+    behind everything else while both partitions keep their prior order.
+    """
+    blamed = frozenset(getattr(cohort, 'implicated', ()))
+    if getattr(cohort, 'lane', 'standard') != 'conservative' or not blamed:
+        return list(ordered)
+    return [hit for hit in ordered if hit.key not in blamed] + \
+           [hit for hit in ordered if hit.key in blamed]
+
+
 def selection_metrics(pool, items):
     by_key = {item.key: item for item in pool}
     shown = [by_key[item['key']] for item in items]

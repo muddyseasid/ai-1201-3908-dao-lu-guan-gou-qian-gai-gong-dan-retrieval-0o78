@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     at INTEGER NOT NULL,
     route TEXT NOT NULL,
     response TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (epoch, run)
 );
 CREATE TABLE IF NOT EXISTS outcomes (
@@ -24,7 +25,20 @@ CREATE TABLE IF NOT EXISTS outcomes (
     FOREIGN KEY (epoch, run) REFERENCES decisions (epoch, run)
 );
 CREATE INDEX IF NOT EXISTS by_observation ON outcomes (epoch, at, route);
+CREATE INDEX IF NOT EXISTS by_outcome_time ON outcomes (at, route);
+CREATE TABLE IF NOT EXISTS lane_state (
+    version INTEGER PRIMARY KEY,
+    lane TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
 '''
+
+MIGRATIONS = (
+    ('decisions', 'version', 'ALTER TABLE decisions ADD COLUMN version INTEGER NOT NULL DEFAULT 0'),
+    ('lane_state', 'version',
+     'DROP TABLE IF EXISTS lane_state;'
+     'CREATE TABLE lane_state (version INTEGER PRIMARY KEY, lane TEXT NOT NULL, at INTEGER NOT NULL);'),
+)
 
 
 class Journal:
@@ -34,6 +48,14 @@ class Journal:
         with self.open() as conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn):
+        for table, column, statement in MIGRATIONS:
+            columns = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+            if column not in columns:
+                conn.executescript(statement)
 
     @contextmanager
     def open(self, *, writer=False):

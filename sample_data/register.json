@@ -205,6 +205,12 @@
       }
     },
     "signal": {},
+    "routing": {
+      "window_seconds": 900,
+      "min_samples": 10,
+      "error_threshold": 0.1,
+      "recovery_threshold": 0.05
+    },
     "operation": {
       "district_graph": {
         "north": [
